@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 # Neuro SAN Studio
 
 **Your launchpad for building intelligent multi-agent systems.** Neuro SAN Studio is a hands-on playground for the
@@ -469,3 +470,6 @@ a Slack integration that lets you interact with Neuro SAN directly from your wor
 ## More details
 
 For more information, check out the [Cognizant AI Lab Neuro SAN landing page](https://www.cognizant.com/us/en/ai-lab/neuro-san).
+=======
+# Neuro-San-Studio-Hackathon
+>>>>>>> 65128812c1ff45bcc3df1d2f58ff375b229fbc75

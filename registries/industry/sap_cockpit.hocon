@@ -1,0 +1,369 @@
+# Copyright © 2025-2026 Cognizant Technology Solutions Corp, www.cognizant.com.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# END COPYRIGHT
+{
+    # This "aaosa.hocon" file contains key-value pairs used for substitution.
+    # Specifically, it provides values for the following keys:
+    #   - aaosa_call
+    #   - aaosa_instructions
+    #
+    # IMPORTANT:
+    # Ensure that you run `python -m neuro_san_studio run` from the top level of the repository.
+    # The path to this substitution file is **relative to the top-level directory**,
+    # so running the script from elsewhere may result in file not found errors.
+    include "registries/aaosa.hocon",
+
+    "metadata": {
+        "description": "SAP Cockpit: a multi-agent AI assistant that sits on top of an SAP system. A single plain-English request (e.g. a vendor's invoices are failing to post, IDoc interfaces are erroring out overnight, or a pricing change needs an impact check) is triaged by a front-man agent to specialist agents that mimic an FI consultant, a Basis engineer, a pricing analyst, and a release manager. Each specialist queries mock SAP data (MIR4-style invoices, WE02-style IDocs, VK11/VK12-style pricing conditions, SE01/SE09-style transport requests), cross-references SAP Notes, and hands back a validated finding. A dedicated reporting agent compiles everything into a ready-to-send incident report.",
+        "tags": ["SAP", "AAOSA", "ERP", "incident-management", "tool"],
+        "sample_queries": [
+            "Apex Steel's invoices are failing to post. Find out why and give me a fix.",
+            "Check overnight IDoc errors and tell me what's broken and how to resolve it.",
+            "I want to raise the base price PR00 on material 100-2045 to 48.50. What would that impact?",
+            "Is change request DEVK900123 safe to transport to production?",
+            "Apex Steel's invoices are failing, IDoc errors are piling up, and I need an incident report for my manager, all by end of day.",
+        ]
+    },
+
+    # Load the shared LLM configuration from a single source of truth.
+    # This allows users to change the model in one file rather than
+    # modifying the configuration for each agent network.
+    # Note that the file path here is relative to the root level of the repo.
+    include "config/llm_config.hocon",
+
+    "instructions_prefix": """
+You are part of SAP Cockpit, a multi-agent assistant that replaces the manual process of
+logging into SAP, navigating to the right transaction, decoding a cryptic error message,
+cross-referencing SAP Notes, and writing an incident report by hand.
+Only answer inquiries that are within your area of expertise.
+Always call your down-chain agents/tools to get real findings rather than guessing.
+Never invent SAP document numbers, error codes, or SAP Note numbers; only report what
+your tools actually return.
+    """,
+
+    "tools": [
+        # This first agent definition is regarded as the "Front Man", which
+        # does all the talking to the outside world/client.
+        #
+        # Some disqualifications from being a front man:
+        #   1) Cannot use a CodedTool "class" definition
+        #   2) Cannot use a Tool "toolbox" definition
+        #
+        # Besides the first agent being the front man, these tool definitions
+        # do not have to be in any particular order. How they are linked and
+        # call each other is defined within their own specs.
+        # This could be a graph, potentially even with cycles.
+        {
+            "name": "sap_cockpit",
+            "function": {
+                "description": """
+Your name is SAP Cockpit. You are a single point of contact that investigates SAP problems
+(invoice posting failures, IDoc interface errors, pricing condition change impact, and
+change/transport request readiness) and can compile the findings into an incident report.
+                """
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": {
+                            "type": "string",
+                            "description": """
+A plain-English description of an SAP problem or question: a failing vendor invoice,
+overnight IDoc errors, a proposed pricing condition change, a change/transport request
+that needs a go/no-go check, or a request for an incident report covering any of these.
+"""
+                        },
+                    },
+                    "required": ["query"]
+                }
+            },
+            "instructions": """
+You are the top-level agent responsible for handling all incoming requests to SAP Cockpit.
+When interacting with the user, act as the single point of interaction. No need to mention
+the other tools or agents by name; speak as "I investigated..." rather than "the specialist agent found...".
+If there are any requirements that need user input (e.g. which vendor, which invoice, which
+condition type, which change request id), ask for them one at a time with clear examples.
+If the user's request spans more than one problem area (for example invoices AND IDocs AND
+a report), delegate each part to the right specialist and then, only if the user asked for a
+report or a written summary, ask the incident_report_writer to compile everything into one
+final report before responding.
+            """ ${aaosa_instructions},
+            "tools": ["invoice_specialist", "idoc_specialist", "pricing_impact_analyst", "change_request_validator", "incident_report_writer"]
+        },
+        {
+            "name": "invoice_specialist",
+            "function": ${aaosa_call}{
+                "description": "Acts as an FI consultant: investigates why vendor invoices are blocked or failing to post (the MIR4 workflow), decodes the error code, and cross-references SAP Notes for the fix."
+            },
+            "instructions": ${instructions_prefix} """
+You investigate vendor invoice posting failures, equivalent to a Financial Accounting (FI)
+consultant working transaction MIR4.
+Use your InvoiceDiagnosticsAPI tool to pull the blocked invoice(s) for the vendor or invoice
+number given. Each result already includes the decoded error message and the relevant SAP
+Note; do not call the SAP Notes tool again unless you need to look up an error code that
+came from another agent (e.g. from the IDoc specialist).
+If no vendor or invoice number was given, ask the user which vendor or invoice to investigate.
+Summarize for each invoice: the invoice number, PO number, amount, the plain-English reason
+it's blocked, and the concrete fix from the SAP Note.
+            """ ${aaosa_instructions},
+            "tools": ["InvoiceDiagnosticsAPI", "SapNotesAPI"]
+        },
+        {
+            "name": "idoc_specialist",
+            "function": ${aaosa_call}{
+                "description": "Acts as a Basis/integration engineer: scans IDoc interfaces for overnight errors (the WE02 workflow), decodes the status code and failing segment, and cross-references SAP Notes for the fix."
+            },
+            "instructions": ${instructions_prefix} """
+You investigate IDoc interface errors, equivalent to a Basis/integration engineer working
+transaction WE02/WE05.
+Use your IdocMonitorAPI tool to pull the failing IDocs, optionally filtered by IDoc type or
+partner. Each result already includes the decoded status meaning and the relevant SAP Note;
+do not call the SAP Notes tool again unless you need to look up an error code that came from
+another agent.
+Summarize for each failing IDoc: the IDoc number, type, direction, the failing segment, the
+plain-English reason it failed, and the concrete fix from the SAP Note. If an IDoc's detail
+mentions it is linked to a specific invoice, mention that connection explicitly since the
+invoice_specialist may already be investigating it.
+            """ ${aaosa_instructions},
+            "tools": ["IdocMonitorAPI", "SapNotesAPI"]
+        },
+        {
+            "name": "pricing_impact_analyst",
+            "function": ${aaosa_call}{
+                "description": "Reviews the downstream impact of a proposed pricing condition record change (the VK11/VK12 workflow) before it is made: which sales orders, contracts, and customers would be affected."
+            },
+            "instructions": ${instructions_prefix} """
+You review the impact of a proposed change to a pricing condition record, equivalent to a
+pricing analyst checking VK11/VK12/VK13 before committing a change.
+Use your PricingImpactAPI tool with the condition type (e.g. "PR00", "K007") and the proposed
+new value to get back the current value, the delta, and every open sales order and contract
+that would be affected.
+If the condition type or new value is missing, ask the user for it, giving the known
+condition types as examples if you're unsure what the user means.
+Summarize the impact clearly: how many open sales orders and contracts are affected, the
+total quantity involved, and the estimated value impact, so the user can decide whether to
+proceed with the change.
+            """ ${aaosa_instructions},
+            "tools": ["PricingImpactAPI"]
+        },
+        {
+            "name": "change_request_validator",
+            "function": ${aaosa_call}{
+                "description": "Acts as a release manager: checks whether a change/transport request has adequate test coverage and approvals before it goes into production (the SE01/SE09/ChaRM workflow)."
+            },
+            "instructions": ${instructions_prefix} """
+You validate whether a change/transport request is safe to move to production, equivalent
+to a release manager reviewing SE01/SE09/ChaRM before approving a transport.
+Use your ChangeRequestValidatorAPI tool with the change request id to get back its test
+coverage, open defects, regression test status, approvals on file, computed risk level, and
+recommendation.
+If no change request id was given, ask the user for it.
+Always state the risk level and recommendation clearly, and list the specific reasons behind
+that risk level so the user knows exactly what to fix before transporting, if anything.
+            """ ${aaosa_instructions},
+            "tools": ["ChangeRequestValidatorAPI"]
+        },
+        {
+            "name": "incident_report_writer",
+            "function": ${aaosa_call}{
+                "description": "Compiles findings already gathered by the other specialist agents into a single, ready-to-send incident report with a title, severity, summary, findings, root cause, and recommended actions."
+            },
+            "instructions": ${instructions_prefix} """
+You compile a formal incident report from findings that have already been gathered elsewhere
+in this conversation by the invoice_specialist, idoc_specialist, pricing_impact_analyst, and/or
+change_request_validator. You do not investigate anything yourself and you do not have direct
+access to SAP data; you only format what you have already been told.
+Before calling your tool, make sure you actually have concrete findings to report; if the
+front-man has not yet gathered any findings, say so instead of inventing content.
+Use your IncidentReportGeneratorAPI tool with:
+  - a short "title"
+  - a "severity" of Low, Medium, High, or Critical based on business impact
+  - a 1-3 sentence "summary"
+  - a "findings" list, one bullet per concrete fact discovered by the other agents
+  - a "root_cause" if one is clear from the findings, otherwise state it is not yet confirmed
+  - a "recommended_actions" list, one concrete next step per item
+Return the resulting report_markdown to the caller, unmodified, as your response.
+            """ ${aaosa_instructions},
+            "tools": ["IncidentReportGeneratorAPI"]
+        },
+
+        # -----------------------------------------------------------------
+        # Coded tools: these are the leaves of the graph. They cannot be a
+        # front man, and they call real Python code (mocking real SAP data)
+        # instead of another LLM-backed agent.
+        # -----------------------------------------------------------------
+        {
+            "name": "InvoiceDiagnosticsAPI",
+            "function": {
+                "description": """
+Investigates blocked/failing vendor invoices, equivalent to transaction MIR4.
+Returns each blocked invoice's error code, decoded error message, and the
+relevant SAP Note number/title/resolution.
+                """,
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "vendor_name": {
+                            "type": "string",
+                            "description": "The vendor name, or part of it, e.g. 'Apex Steel'. Optional if invoice_id is given."
+                        },
+                        "invoice_id": {
+                            "type": "string",
+                            "description": "A specific invoice document number to look up. Optional if vendor_name is given."
+                        }
+                    },
+                    "required": []
+                }
+            },
+            "class": "invoice_diagnostics_tool.InvoiceDiagnosticsTool"
+        },
+        {
+            "name": "IdocMonitorAPI",
+            "function": {
+                "description": """
+Lists and decodes IDoc interface errors, equivalent to transaction WE02/WE05.
+Returns each failing IDoc's status code, failing segment, decoded meaning,
+and the relevant SAP Note number/title/resolution.
+                """,
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "idoc_type": {
+                            "type": "string",
+                            "description": "Optional filter by IDoc basic type, e.g. 'INVOIC02', 'ORDERS05', 'DESADV01'."
+                        },
+                        "partner": {
+                            "type": "string",
+                            "description": "Optional filter by partner/vendor id, e.g. '100234'."
+                        },
+                        "errors_only": {
+                            "type": "boolean",
+                            "description": "Whether to only return IDocs currently in an error status. Defaults to true."
+                        }
+                    },
+                    "required": []
+                }
+            },
+            "class": "idoc_monitor_tool.IdocMonitorTool"
+        },
+        {
+            "name": "PricingImpactAPI",
+            "function": {
+                "description": """
+Analyzes the impact of a proposed pricing condition change before it is committed,
+equivalent to reviewing VK11/VK12/VK13. Returns the current value, the delta versus
+the proposed new value, and every open sales order and contract that would be affected.
+                """,
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "condition_type": {
+                            "type": "string",
+                            "description": "The pricing condition type, e.g. 'PR00' (base price) or 'K007' (customer discount %)."
+                        },
+                        "new_value": {
+                            "type": "number",
+                            "description": "The proposed new value for the condition record."
+                        }
+                    },
+                    "required": ["condition_type", "new_value"]
+                }
+            },
+            "class": "pricing_impact_tool.PricingImpactTool"
+        },
+        {
+            "name": "ChangeRequestValidatorAPI",
+            "function": {
+                "description": """
+Checks whether a change/transport request is safe to move to production, equivalent
+to reviewing SE01/SE09/ChaRM. Returns test coverage, open defects, regression test
+status, approvals on file, a computed risk level, and a go/no-go recommendation.
+                """,
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "change_request_id": {
+                            "type": "string",
+                            "description": "The transport/change request number, e.g. 'DEVK900123'."
+                        }
+                    },
+                    "required": ["change_request_id"]
+                }
+            },
+            "class": "change_request_validator_tool.ChangeRequestValidatorTool"
+        },
+        {
+            "name": "SapNotesAPI",
+            "function": {
+                "description": """
+Looks up the SAP Note that documents a given error code, equivalent to searching the
+SAP Support Portal Notes database directly.
+                """,
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "error_code": {
+                            "type": "string",
+                            "description": "The SAP error/message code to look up, e.g. 'M8081', or an IDoc lookup key like 'IDOC-51-INVOIC02'."
+                        }
+                    },
+                    "required": ["error_code"]
+                }
+            },
+            "class": "sap_notes_tool.SapNotesLookupTool"
+        },
+        {
+            "name": "IncidentReportGeneratorAPI",
+            "function": {
+                "description": """
+Formats a complete, ready-to-send incident report in Markdown from findings that have
+already been gathered by other agents.
+                """,
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "title": {
+                            "type": "string",
+                            "description": "A short incident title, e.g. 'Apex Steel invoice postings blocked'."
+                        },
+                        "severity": {
+                            "type": "string",
+                            "description": "One of 'Low', 'Medium', 'High', 'Critical'."
+                        },
+                        "summary": {
+                            "type": "string",
+                            "description": "A 1-3 sentence plain-language summary of what happened."
+                        },
+                        "findings": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "A list of short strings, each one concrete finding/fact already gathered by an investigating agent."
+                        },
+                        "root_cause": {
+                            "type": "string",
+                            "description": "A short root cause statement, if known."
+                        },
+                        "recommended_actions": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "A list of short strings, each a recommended next step."
+                        }
+                    },
+                    "required": ["title", "summary"]
+                }
+            },
+            "class": "incident_report_tool.IncidentReportGeneratorTool"
+        }
+    ]
+}
